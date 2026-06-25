@@ -36,12 +36,15 @@ import math
 
 class MobiusHilbertSpace(nn.Module):
     """RP^n 投影 + 对径点等价 (antipodal equivalence)。"""
-    def project(self, x):
-        """归一化 + 首元素符号对齐 → 对径点等价。"""
+    def project(self, x, radius=None):
+        """归一化 + 首元素符号对齐 → 对径点等价。可选参数化投影半径。"""
         x = F.normalize(x, dim=-1, eps=1e-8)
         sign = torch.sign(x[..., 0:1])
         sign = sign.masked_fill(sign == 0, 1.0)
-        return x * sign
+        x = x * sign
+        if radius is not None:
+            x = x * radius.unsqueeze(-1)
+        return x
 
     def cos_sim(self, x, y):
         """对径等价的余弦相似度（绝对值）。"""
@@ -223,6 +226,16 @@ class AtlasV10(nn.Module):
                 nn.Linear(16, param_dim),
             )
 
+            # ★ ★ 参数化投影半径：R = f(state_param)
+            self.radius_net = nn.Sequential(
+                nn.Linear(param_dim, 8),
+                nn.ReLU(),
+                nn.Linear(8, 1),
+                nn.Tanh(),
+            )
+            nn.init.zeros_(self.radius_net[2].weight)
+            nn.init.zeros_(self.radius_net[2].bias)
+
         # ★ 双流：ρ 预测器（解码器，不再是推断器）
         if rho_dim > 0:
             if param_dim > 0:
@@ -285,6 +298,7 @@ class AtlasV10(nn.Module):
         if self.param_dim > 0:
             state_param = torch.zeros(B, self.param_dim, device=device)
             param_list = []
+            radius_list = []
 
         # 2) 持久自我（单序列内 EMA，从零开始 —— 无跨 Batch 污染）
         identity = torch.zeros(B, self.dim, device=device)
@@ -313,6 +327,11 @@ class AtlasV10(nn.Module):
                 state_param = torch.tanh(state_param)  # bounded in (-1, 1)
                 param_list.append(state_param)
 
+                # ★ 参数化投影半径：R = f(state_param) ∈ [0.3, 1.7]
+                R_raw = self.radius_net(state_param)  # [B, 1], tanh output
+                R = (1.0 + 0.7 * R_raw).squeeze(-1)   # [B]
+                radius_list.append(R)
+
             # ★ 窗口统计量：滑动窗口均值和标准差替代瞬时能量标量
             energy_scalar = state.norm(dim=-1, keepdim=True)  # [B, 1]
             # 窗口统计是特征提取，不参与梯度回溯
@@ -324,7 +343,7 @@ class AtlasV10(nn.Module):
                 window_mean = window_data.mean(dim=-1, keepdim=True)   # [B, 1]
                 window_std = window_data.std(dim=-1, keepdim=True, unbiased=False)  # [B, 1] 总体标准差
 
-            state = self.mobius.project(state)
+            state = self.mobius.project(state, R if self.param_dim > 0 else None)
 
             # --- K 步思考循环 ---
             token_states = [state.clone()]
@@ -363,8 +382,8 @@ class AtlasV10(nn.Module):
                 )
                 # 修正项：残差门（reconstruction correction）
                 new_state = new_state + gate.unsqueeze(-1) * (recon - state)
-                # RP^n 投影
-                state = self.mobius.project(new_state)
+                # RP^n 投影（参数化半径）
+                state = self.mobius.project(new_state, R if self.param_dim > 0 else None)
 
                 # 局部自我更新（慢 EMA，断流 —— 单序列内，无跨 Batch）
                 identity = 0.995 * identity + 0.005 * state.detach()
@@ -421,6 +440,7 @@ class AtlasV10(nn.Module):
             traj['rho_preds'] = torch.stack(rho_list, dim=1)          # [B, L, rho_dim]
         if self.param_dim > 0:
             traj['state_param'] = torch.stack(param_list, dim=1)      # [B, L, param_dim]
+            traj['radius'] = torch.stack(radius_list, dim=1)           # [B, L] 参数化投影半径
 
         return predictions, traj
 
