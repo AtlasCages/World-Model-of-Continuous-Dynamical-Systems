@@ -203,8 +203,8 @@ def train_model(model, train_loader, val_loader, loss_fn, optimizer,
 @torch.no_grad()
 def step_model(model, state, identity, sensor_input=None,
                energy_buffer=None, buffer_idx=0, freeze_rho_input=False,
-               state_param=None):
-    """模型单步前向传播（可切换外驱/自驱模式）。
+               state_param=None, R=None):
+    """模型单步前向传播（可切换外驱/自驱模式）— Poincaré 版。
 
     参数
     ----------
@@ -217,27 +217,30 @@ def step_model(model, state, identity, sensor_input=None,
     freeze_rho_input : bool
         True = 冻结窗口统计量和 state_param（自驱时保持干预时刻的值）。
     state_param : [1, param_dim] 或 None
-        系统参数状态（脱离 RP^n，仅外驱模式更新）。
+        系统参数状态（庞加莱球半径由其驱动）。
+    R : [1, 1] 或 None
+        庞加莱球半径（由 curvature_net 产生，冻结时不更新）。
 
     返回
     -------
-    state : [1, dim]          新状态（state_angle）
+    state : [1, dim]          新状态
     identity : [1, dim]       更新后的自我锚点
     prediction : [1, pred_dim] 预测读出
     gate_max : float           本步 K 步思考中最大 Gate 值
     recon_max : float          本步最大重建残差
-    energy_scalar : float      归一化前状态能量（调试用）
+    energy_scalar : float      状态能量（调试用）
     rho_pred : float | None    ρ 预测值
     energy_buffer : [1, window_size]  更新后的缓冲区
     buffer_idx : int           更新后的写入索引
     state_param : [1, param_dim] 或 None  更新后的系统参数状态
+    R : [1, 1] 或 None         当前的庞加莱球半径
     """
     k = model.K
+    has_curvature = hasattr(model, 'curvature_net') and model.param_dim > 0
 
     # --- 外驱注入（自驱模式下跳过）---
     if sensor_input is not None:
         perturb = model.sensor_proj(sensor_input.to(state.device))
-        state = state + perturb
 
         # ★ 更新 state_param（仅非冻结的外驱模式）
         if not freeze_rho_input and hasattr(model, 'param_encoder') and model.param_dim > 0:
@@ -245,32 +248,41 @@ def step_model(model, state, identity, sensor_input=None,
                 state_param = torch.zeros(1, model.param_dim, device=state.device)
             state_param = model.param_encoder(
                 torch.cat([state_param, sensor_input.to(state.device)], dim=-1))
-            state_param = torch.tanh(state_param)  # bounded in (-1, 1)
+            state_param = torch.tanh(state_param)
 
-    # ★ 窗口统计量：滑动窗口均值和标准差替代瞬时能量标量
+            # ★ ★ 曲率更新
+            R = 1.0 + 0.5 * model.curvature_net(state_param)
+            R = R.clamp(min=0.3)
+
+        # ★ 用 exp_map 注入传感器扰动
+        if has_curvature and R is not None:
+            state = model.mobius.exp_map(state, perturb, R)
+        else:
+            state = state + perturb
+            state = model.mobius.project(state)
+
+    # ★ 窗口统计量（仅用于旧版 rho_predictor 回退）
     energy_scalar = state.norm(dim=-1, keepdim=True)  # [1, 1]
     if energy_buffer is None:
         energy_buffer = torch.zeros(1, model.window_size, device=state.device)
     if not freeze_rho_input:
-        # 正常模式：更新滑动窗口
         energy_buffer[:, buffer_idx % model.window_size] = energy_scalar.squeeze(-1)
         new_buffer_idx = buffer_idx + 1
     else:
-        # ★ 冻结模式：保持缓冲区不变（自驱时用干预时刻的窗口统计量）
         new_buffer_idx = buffer_idx
     n_valid = min(new_buffer_idx, model.window_size)
     window_data = energy_buffer[:, :n_valid]
-    window_mean = window_data.mean(dim=-1, keepdim=True)   # [1, 1]
-    window_std = window_data.std(dim=-1, keepdim=True, unbiased=False)  # [1, 1] 总体标准差
+    window_mean = window_data.mean(dim=-1, keepdim=True)
+    window_std = window_data.std(dim=-1, keepdim=True, unbiased=False)
 
-    state = model.mobius.project(state)
+    if has_curvature and R is not None:
+        state = model.mobius.project_poincare(state, R)
 
-    # --- K 步思考循环 ---
+    # --- K 步思考循环（Poincaré 动力学）---
     gate_vals = []
     recon_vals = []
 
     for step in range(k):
-        # ★ state_param 条件（如果启用双状态架构）
         cond = state_param if model.param_dim > 0 else None
 
         nm = model.neuromodulator(state, cond)
@@ -286,36 +298,41 @@ def step_model(model, state, identity, sensor_input=None,
         gate = model.residual_gate(state, cond)
         gate_vals.append(gate)
 
-        new_state = state + (
+        # ★ ★ 统一 Poincaré exp_map 更新
+        delta_total = (
             w_a.unsqueeze(-1) * delta_attr
             + w_i.unsqueeze(-1) * delta_ident
             + w_g.unsqueeze(-1) * delta_goal
+            + gate.unsqueeze(-1) * (recon - state)
         )
-        new_state = new_state + gate.unsqueeze(-1) * (recon - state)
-        state = model.mobius.project(new_state)
+        if has_curvature and R is not None:
+            state = model.mobius.exp_map(state, delta_total, R)
+            state = model.mobius.project_poincare(state, R)
+        else:
+            state = state + delta_total
+            state = model.mobius.project(state)
 
-        # 自我锚点慢更新（自驱模式下继续更新 —— 让 identity 也适应新流形）
+        # 自我锚点慢更新
         identity = 0.995 * identity + 0.005 * state.detach()
 
+    # ★ 预测
     prediction = model.predict(state)
 
-    # ★ 双流：ρ 预测（state_param 解码 / 窗口统计量推断）
+    # ★ ρ 预测
     rho_pred = None
     if model.rho_predictor is not None:
         if hasattr(model, 'param_encoder') and model.param_dim > 0 and state_param is not None:
-            # 新架构：从 state_param 解码
             rho_pred = model.rho_predictor(state_param)
         else:
-            # 旧架构：窗口统计量 → ρ
             rho_pred = model.rho_predictor(
-                torch.cat([state, window_mean, window_std], dim=-1))  # [1, rho_dim]
+                torch.cat([state, window_mean, window_std], dim=-1))
 
-    # 取 K 步中的最大值（保留峰值信号）
-    gate_max = torch.stack(gate_vals).max(dim=0).values  # [1]
-    recon_max = torch.stack(recon_vals).max(dim=0).values  # [1]
+    gate_max = torch.stack(gate_vals).max(dim=0).values
+    recon_max = torch.stack(recon_vals).max(dim=0).values
 
     return (state, identity, prediction, gate_max.item(), recon_max.item(),
-            energy_scalar.item(), rho_pred, energy_buffer, new_buffer_idx, state_param)
+            energy_scalar.item(), rho_pred, energy_buffer, new_buffer_idx,
+            state_param, R)
 
 
 def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
@@ -405,17 +422,18 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
     sig_field = 'recon' if trigger_signal == 'recon' else 'gate'
     sig_label = {'gate': 'Gate', 'recon': 'Recon Error'}[sig_field]
 
-    # ★ 初始化能量滑动窗口缓冲区 + state_param
+    # ★ 初始化能量滑动窗口缓冲区 + state_param / R
     energy_buffer = None
     buffer_idx = 0
-    state_param = None  # 自驱时冻结保存
+    state_param = None
+    R = None
 
     for t in range(T):
         sensor_input = torch.from_numpy(norm_traj[t:t+1]).float().to(device)  # [1, 3]
-        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param = step_model(
+        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param, R = step_model(
             model, state, identity, sensor_input=sensor_input,
             energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-            state_param=state_param)
+            state_param=state_param, R=R)
 
         pred_np = pred.cpu().numpy()[0]
         pred_orig = pred_np * std_arr + mean_arr
@@ -425,15 +443,11 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
         record['recon'][t] = recon_val
         record['input_used'][t] = norm_traj[t]
 
-        # 收集前 drift_start 步的 baseline（用触发信号）
-        if t < drift_start:
-            baseline_vals.append(gate_val if sig_field == 'gate' else recon_val)
-
         # 记录 ρ 预测（如果有）
         if rho_pred is not None:
             record['rho_pred'][t] = rho_pred.item()
 
-        # 收集前 drift_start 步的 baseline（用触发信号）
+        # 收集前 drift_start 步的 baseline
         if t < drift_start:
             baseline_vals.append(gate_val if sig_field == 'gate' else recon_val)
 
@@ -476,23 +490,24 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
     energy_buffer = None
     buffer_idx = 0
     state_param = None
+    R = None
 
     # 先跑外驱到干预点前的最后一个预测
     for t in range(intervene_t):
         sensor_input = torch.from_numpy(norm_traj[t:t+1]).float().to(device)
-        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param = step_model(
+        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param, R = step_model(
             model, state, identity, sensor_input=sensor_input,
             energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-            state_param=state_param)
+            state_param=state_param, R=R)
 
-    # 干预点：记录干预前的预测作为第一个自驱输入（state_param 到此已融合干预后的传感器信息）
-    state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param = step_model(
+    # 干预点
+    state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param, R = step_model(
         model, state, identity,
         sensor_input=torch.from_numpy(norm_traj[intervene_t:intervene_t+1]).float().to(device),
         energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-        state_param=state_param)
+        state_param=state_param, R=R)
 
-    record['mode'][intervene_t] = 'external'  # 干预点仍用外驱
+    record['mode'][intervene_t] = 'external'
     record['gate'][intervene_t] = gate_val
     record['energy'][intervene_t] = energy_val
     if rho_pred is not None:
@@ -502,9 +517,9 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
     if freeze_identity:
         identity_frozen = identity.clone()
 
-    # 自驱循环：用模型自己的预测作为下一时刻的输入
+    # 自驱循环
     record['pred_self'][intervene_t] = pred.cpu().numpy()[0] * std_arr + mean_arr
-    prev_pred = pred  # 用于自驱输入
+    prev_pred = pred
 
     self_driven_mask = []
 
@@ -512,14 +527,13 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
         if freeze_identity:
             identity = identity_frozen.clone()
 
-        # ★ 自驱：用上一步的预测（经过 z-score 标准化）作为输入
-        pred_norm = (prev_pred - mean_t) / std_t  # [1, 3]
+        pred_norm = (prev_pred - mean_t) / std_t
 
-        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param = step_model(
+        state, identity, pred, gate_val, recon_val, energy_val, rho_pred, energy_buffer, buffer_idx, state_param, R = step_model(
             model, state, identity, sensor_input=pred_norm,
             energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-            freeze_rho_input=True,  # ★ 冻结：不更新 state_param/窗口统计量
-            state_param=state_param)  # ★ 传入定格值
+            freeze_rho_input=True,
+            state_param=state_param, R=R)
 
         pred_orig = pred.cpu().numpy()[0] * std_arr + mean_arr
         record['pred_self'][t] = pred_orig
@@ -534,14 +548,12 @@ def run_drive_experiment(model, device, mean_arr, std_arr, dt=0.02,
 
         prev_pred = pred
 
-        # 检查当前触发信号是否异常
         current_signal = recon_val if trigger_signal == 'recon' else gate_val
         if current_signal > trigger_threshold:
             self_driven_mask.append('⚠')
         else:
             self_driven_mask.append('·')
 
-    # 输出自驱段报警状态
     alarm_rate = self_driven_mask.count('⚠') / len(self_driven_mask) if self_driven_mask else 0
     sig_label = {'gate': 'Gate', 'recon': 'Recon'}[trigger_signal]
     print(f"  自驱段 {sig_label} 报警率: {alarm_rate:.1%} ({self_driven_mask.count('⚠')}/{len(self_driven_mask)})")
@@ -573,6 +585,7 @@ def run_baseline_self_driven(model, device, mean_arr, std_arr, dt=0.02, total_st
     energy_buffer = None
     buffer_idx = 0
     state_param = None
+    R = None
 
     # 用一小段真实数据引导模型进入吸引子
     guide = generate_lorenz_trajectory(20, dt=dt, rho=28.0)
@@ -580,10 +593,10 @@ def run_baseline_self_driven(model, device, mean_arr, std_arr, dt=0.02, total_st
 
     for t in range(20):
         sensor_input = torch.from_numpy(guide_norm[t:t+1]).float().to(device)
-        state, identity, pred, _, _, _, _, energy_buffer, buffer_idx, state_param = step_model(
+        state, identity, pred, _, _, _, _, energy_buffer, buffer_idx, state_param, R = step_model(
             model, state, identity, sensor_input=sensor_input,
             energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-            state_param=state_param)
+            state_param=state_param, R=R)
 
     # 进入自驱
     trajectory = []
@@ -594,10 +607,11 @@ def run_baseline_self_driven(model, device, mean_arr, std_arr, dt=0.02, total_st
         pred_norm = (prev_pred - torch.from_numpy(mean_arr).float().unsqueeze(0).to(device)) \
                     / (torch.from_numpy(std_arr).float().unsqueeze(0).to(device) + 1e-8)
 
-        state, identity, pred, gate_val, _, _, _, energy_buffer, buffer_idx, state_param = step_model(
+        state, identity, pred, gate_val, _, _, _, energy_buffer, buffer_idx, state_param, R = step_model(
             model, state, identity, sensor_input=pred_norm,
             energy_buffer=energy_buffer, buffer_idx=buffer_idx,
-            freeze_rho_input=True, state_param=state_param)
+            freeze_rho_input=True, state_param=state_param,
+            R=R)
 
         pred_orig = pred.cpu().numpy()[0] * std_arr + mean_arr
         trajectory.append(pred_orig)
