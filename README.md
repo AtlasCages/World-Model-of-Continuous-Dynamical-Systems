@@ -55,23 +55,9 @@
 
 ### MiniAtlasV10 — 纯状态机认知动力系统
 
-```
-                          ┌──────────────────────────────────┐
-                          │           Poincaré Ball          │
-                          │       (curvature c = -1/R²)      │
-                          │                                  │
-输入 ──► sensor_proj ──► state ◄── K 步思考循环 ──► predict ──► 输出
-                           │     │
-                           │     ├── AttractorOperator (符号基 + 软分配拉力)
-                           │     ├── IdentityOperator (持久自我引力)
-                           │     ├── GoalOperator (偏好方向)
-                           │     └── ResidualGate (残差修正)
-                           │
-                      state_param ◄── param_encoder
-                           │
-                      curvature_net ──► R ∈ (0.5, 1.5)
-                      rho_predictor ──► ρ 预测
-```
+<p align="center">
+  <img src="architecture.png" alt="MiniAtlasV10 Architecture" width="800">
+</p>
 
 ### 核心组件
 
